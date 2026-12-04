@@ -1,8 +1,11 @@
-
 .venv/
 .venv312/
 __pycache__/
 *.pyc
 dataset-resized/
 scan_history.json
+user_feedback.json
+eco_points.json
+feedback_images/
+reports/
 .streamlit/secrets.toml

@@ -1,100 +1,59 @@
+"""Train the Organic (O) / Recyclable (R) model.
 
-import json
+Example:
+    python train_binary_model.py --data-dir ~/Downloads/archive/dataset
+
+The dataset folder must contain TRAIN/ and TEST/, each with O/ and R/ folders
+(Kaggle "Waste Classification Data").
+"""
+
+import argparse
 from pathlib import Path
+
 import tensorflow as tf
-from tensorflow.keras import layers, models
-from tensorflow.keras.applications import MobileNetV2
 
-# Downloaded dataset location
-DATA_DIR = (
-    Path.home() / "Downloads" / "archive" / "dataset"
-)
-
-TRAIN_DIR = DATA_DIR / "TRAIN"
-TEST_DIR = DATA_DIR / "TEST"
-
-if not TRAIN_DIR.exists() or not TEST_DIR.exists():
-    raise FileNotFoundError(
-        "Dataset folder not found. Check the archive/dataset path."
-    )
+from training_utils import (BATCH_SIZE, build_model, compute_class_weights,
+                            load_split, save_class_names, train)
 
 IMG_SIZE = (160, 160)
-BATCH_SIZE = 32
 CLASS_NAMES = ["O", "R"]
 
-# Load training images and create validation set
-train_ds = tf.keras.utils.image_dataset_from_directory(
-    TRAIN_DIR,
-    class_names=CLASS_NAMES,
-    validation_split=0.2,
-    subset="training",
-    seed=123,
-    image_size=IMG_SIZE,
-    batch_size=BATCH_SIZE
-)
 
-val_ds = tf.keras.utils.image_dataset_from_directory(
-    TRAIN_DIR,
-    class_names=CLASS_NAMES,
-    validation_split=0.2,
-    subset="validation",
-    seed=123,
-    image_size=IMG_SIZE,
-    batch_size=BATCH_SIZE
-)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data-dir", required=True, help="folder containing TRAIN/ and TEST/")
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--fine-tune-epochs", type=int, default=8, help="0 disables fine-tuning")
+    parser.add_argument("--unfreeze-layers", type=int, default=30)
+    parser.add_argument("--output", default="binary_waste_model.keras")
+    parser.add_argument("--class-names-out", default="binary_class_names.json")
+    args = parser.parse_args()
 
-# Load separate test dataset
-test_ds = tf.keras.utils.image_dataset_from_directory(
-    TEST_DIR,
-    class_names=CLASS_NAMES,
-    image_size=IMG_SIZE,
-    batch_size=BATCH_SIZE,
-    shuffle=False
-)
+    data_dir = Path(args.data_dir).expanduser()
+    train_dir, test_dir = data_dir / "TRAIN", data_dir / "TEST"
+    if not train_dir.exists() or not test_dir.exists():
+        raise FileNotFoundError(f"Expected TRAIN/ and TEST/ inside {data_dir}")
 
-AUTOTUNE = tf.data.AUTOTUNE
-train_ds = train_ds.prefetch(AUTOTUNE)
-val_ds = val_ds.prefetch(AUTOTUNE)
-test_ds = test_ds.prefetch(AUTOTUNE)
+    train_ds, val_ds, _ = load_split(train_dir, IMG_SIZE, CLASS_NAMES)
+    test_ds = tf.keras.utils.image_dataset_from_directory(
+        test_dir, class_names=CLASS_NAMES, image_size=IMG_SIZE,
+        batch_size=BATCH_SIZE, shuffle=False,
+    )
 
-# Use pretrained MobileNetV2
-base_model = MobileNetV2(
-    input_shape=(160, 160, 3),
-    include_top=False,
-    weights="imagenet"
-)
-base_model.trainable = False
+    class_weight = compute_class_weights(train_ds, len(CLASS_NAMES))
+    print("Class weights:", class_weight)
 
-model = models.Sequential([
-    layers.Input(shape=(160, 160, 3)),
-    layers.Rescaling(1.0 / 127.5, offset=-1),
-    base_model,
-    layers.GlobalAveragePooling2D(),
-    layers.Dropout(0.2),
-    layers.Dense(2, activation="softmax")
-])
+    model, base = build_model(IMG_SIZE, len(CLASS_NAMES))
+    train(model, base, train_ds, val_ds, class_weight,
+          args.epochs, args.fine_tune_epochs, args.unfreeze_layers)
 
-model.compile(
-    optimizer="adam",
-    loss="sparse_categorical_crossentropy",
-    metrics=["accuracy"]
-)
+    loss, accuracy = model.evaluate(test_ds, verbose=1)
+    print(f"Test accuracy: {accuracy * 100:.2f}%")
 
-print("Training Organic vs Recyclable model...")
+    model.save(args.output)
+    save_class_names(args.class_names_out, CLASS_NAMES)
+    print(f"Saved {args.output}. Run evaluate.py for the full report.")
 
-model.fit(
-    train_ds,
-    validation_data=val_ds,
-    epochs=5
-)
 
-loss, accuracy = model.evaluate(test_ds, verbose=1)
-print(f"Test accuracy: {accuracy * 100:.2f}%")
-
-# Save under a NEW filename; preserve the existing model
-model.save("binary_waste_model.keras")
-
-with open("binary_class_names.json", "w") as file:
-    json.dump(CLASS_NAMES, file)
-
-print("New binary model saved successfully!")
+if __name__ == "__main__":
+    main()

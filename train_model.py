@@ -1,79 +1,46 @@
+"""Train the six-category material model (cardboard, glass, metal, paper, plastic, trash).
 
-import tensorflow as tf
-from tensorflow.keras import layers, models
-from tensorflow.keras.applications import MobileNetV2
-import json
+Example:
+    python train_model.py --data-dir dataset-resized --epochs 15 --fine-tune-epochs 10
 
-# Dataset settings
-DATA_DIR = "dataset-resized"
+The dataset folder must contain one sub-folder per class (TrashNet layout).
+"""
+
+import argparse
+
+from training_utils import (build_model, compute_class_weights, load_split,
+                            save_class_names, train)
+
 IMG_SIZE = (224, 224)
-BATCH_SIZE = 32
 
-# Load and split the dataset
-train_ds = tf.keras.utils.image_dataset_from_directory(
-    DATA_DIR,
-    validation_split=0.2,
-    subset="training",
-    seed=123,
-    image_size=IMG_SIZE,
-    batch_size=BATCH_SIZE
-)
 
-val_ds = tf.keras.utils.image_dataset_from_directory(
-    DATA_DIR,
-    validation_split=0.2,
-    subset="validation",
-    seed=123,
-    image_size=IMG_SIZE,
-    batch_size=BATCH_SIZE
-)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data-dir", default="dataset-resized")
+    parser.add_argument("--epochs", type=int, default=15, help="head-training epochs (early stopping applies)")
+    parser.add_argument("--fine-tune-epochs", type=int, default=10, help="0 disables fine-tuning")
+    parser.add_argument("--unfreeze-layers", type=int, default=30)
+    parser.add_argument("--output", default="waste_model.keras")
+    parser.add_argument("--class-names-out", default="class_names.json")
+    args = parser.parse_args()
 
-class_names = train_ds.class_names
-print("Waste categories:", class_names)
+    train_ds, val_ds, class_names = load_split(args.data_dir, IMG_SIZE)
+    print("Waste categories:", class_names)
 
-# Improve data loading speed
-AUTOTUNE = tf.data.AUTOTUNE
-train_ds = train_ds.prefetch(buffer_size=AUTOTUNE)
-val_ds = val_ds.prefetch(buffer_size=AUTOTUNE)
+    class_weight = compute_class_weights(train_ds, len(class_names))
+    print("Class weights:", {class_names[k]: round(v, 2) for k, v in class_weight.items()})
 
-# Use a pretrained AI model
-base_model = MobileNetV2(
-    input_shape=(224, 224, 3),
-    include_top=False,
-    weights="imagenet"
-)
-base_model.trainable = False
+    model, base = build_model(IMG_SIZE, len(class_names))
+    train(model, base, train_ds, val_ds, class_weight,
+          args.epochs, args.fine_tune_epochs, args.unfreeze_layers)
 
-# Build our waste classifier
-model = models.Sequential([
-    layers.Input(shape=(224, 224, 3)),
-    layers.Rescaling(1.0 / 127.5, offset=-1),
-    base_model,
-    layers.GlobalAveragePooling2D(),
-    layers.Dropout(0.2),
-    layers.Dense(len(class_names), activation="softmax")
-])
+    loss, acc = model.evaluate(val_ds, verbose=0)
+    print(f"Validation accuracy: {acc * 100:.2f}%")
 
-model.compile(
-    optimizer="adam",
-    loss="sparse_categorical_crossentropy",
-    metrics=["accuracy"]
-)
+    model.save(args.output)
+    save_class_names(args.class_names_out, class_names)
+    print(f"Saved {args.output}. Run evaluate.py for the full report.")
 
-# Train the model
-model.summary()
 
-history = model.fit(
-    train_ds,
-    validation_data=val_ds,
-    epochs=5
-)
-
-# Save the trained model and category names
-model.save("waste_model.keras")
-
-with open("class_names.json", "w") as file:
-    json.dump(class_names, file)
-
-print("Training complete!")
-print("Model saved as waste_model.keras")
+if __name__ == "__main__":
+    main()

@@ -1,11 +1,15 @@
 import json
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import streamlit as st
 import tensorflow as tf
 from PIL import Image
+
+from inference import STATUS_MESSAGES, build_result, prepare_inputs
+from storage import read_data, save_data, total_points
 
 # ---------------- PAGE SETUP ----------------
 st.set_page_config(
@@ -18,6 +22,7 @@ ROOT = Path(__file__).resolve().parent
 HISTORY_FILE = ROOT / "scan_history.json"
 FEEDBACK_FILE = ROOT / "user_feedback.json"
 POINTS_FILE = ROOT / "eco_points.json"
+FEEDBACK_IMAGE_DIR = ROOT / "feedback_images"
 
 # ---------------- WEBSITE DESIGN ----------------
 st.markdown(
@@ -97,28 +102,7 @@ st.markdown(
 )
 
 
-# ---------------- SAFE DATA STORAGE ----------------
-def read_data(path):
-    if path.exists():
-        try:
-            with path.open("r", encoding="utf-8") as file:
-                data = json.load(file)
-            return data if isinstance(data, list) else []
-        except (json.JSONDecodeError, OSError):
-            return []
-    return []
-
-
-def save_data(path, data):
-    try:
-        with path.open("w", encoding="utf-8") as file:
-            json.dump(data, file, indent=4, ensure_ascii=False)
-        return True
-    except OSError as exc:
-        st.error(f"Could not save {path.name}: {exc}")
-        return False
-
-
+# ---------------- DATA STORAGE (see storage.py) ----------------
 history = read_data(HISTORY_FILE)
 feedback_data = read_data(FEEDBACK_FILE)
 eco_points = read_data(POINTS_FILE)
@@ -247,6 +231,10 @@ page = st.sidebar.radio(
 )
 
 st.sidebar.divider()
+current_user = (
+    st.sidebar.text_input("Your name (for eco points)", value="Guest", max_chars=30).strip()
+    or "Guest"
+)
 st.sidebar.caption("Small actions can make a greener future 🌱")
 
 
@@ -258,17 +246,23 @@ if page == "Waste Scanner":
     left, right = st.columns([1.05, 0.95], gap="large")
 
     with left:
-        uploaded_file = st.file_uploader(
-            "Upload a waste image",
-            type=["jpg", "jpeg", "png", "webp"],
-            key="waste_upload",
-        )
+        upload_tab, camera_tab = st.tabs(["Upload image", "Use camera"])
+        with upload_tab:
+            uploaded_file = st.file_uploader(
+                "Upload a waste image",
+                type=["jpg", "jpeg", "png", "webp"],
+                key="waste_upload",
+            )
+        with camera_tab:
+            camera_file = st.camera_input("Take a photo of one waste item")
+
+        source_file = camera_file if camera_file is not None else uploaded_file
         image = None
 
-        if uploaded_file is not None:
+        if source_file is not None:
             try:
-                image = Image.open(uploaded_file).convert("RGB")
-                st.image(image, caption="Uploaded waste image", width=350)
+                image = Image.open(source_file).convert("RGB")
+                st.image(image, caption="Image to analyse", width=350)
             except Exception:
                 st.error("Could not open this image. Try another JPG or PNG.")
         else:
@@ -302,38 +296,23 @@ if page == "Waste Scanner":
         try:
             with st.spinner("Analysing image with both AI models..."):
                 # Models perform their own internal rescaling.
-                category_input = np.asarray(
-                    image.resize((224, 224)), dtype=np.float32
-                )[None, ...]
-                binary_input = np.asarray(
-                    image.resize((160, 160)), dtype=np.float32
-                )[None, ...]
+                category_input, binary_input = prepare_inputs(image)
 
                 category_scores = category_model.predict(category_input, verbose=0)[0]
                 binary_scores = binary_model.predict(binary_input, verbose=0)[0]
 
-                category_index = int(np.argmax(category_scores))
-                binary_index = int(np.argmax(binary_scores))
+                result = build_result(
+                    category_names,
+                    category_scores,
+                    binary_names,
+                    binary_scores,
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                )
 
-                result = {
-                    "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "category": str(category_names[category_index]).lower(),
-                    "category_confidence": round(
-                        float(category_scores[category_index]) * 100, 2
-                    ),
-                    "binary_label": str(binary_names[binary_index]).upper(),
-                    "binary_confidence": round(
-                        float(binary_scores[binary_index]) * 100, 2
-                    ),
-                    "category_scores": {
-                        str(n): round(float(s) * 100, 2)
-                        for n, s in zip(category_names, category_scores)
-                    },
-                    "binary_scores": {
-                        str(n): round(float(s) * 100, 2)
-                        for n, s in zip(binary_names, binary_scores)
-                    },
-                }
+                # Keep the image so a later correction can be saved with it.
+                buffer = BytesIO()
+                image.save(buffer, format="JPEG", quality=90)
+                st.session_state["last_image"] = buffer.getvalue()
 
                 st.session_state["last_result"] = result
                 history.append(result)
@@ -365,11 +344,10 @@ if page == "Waste Scanner":
                 result["binary_confidence"],
             )
 
-        if min(result["category_confidence"], result["binary_confidence"]) < 60:
-            st.warning(
-                "One or both predictions have low confidence. "
-                "Try a clearer image and verify the result."
-            )
+        status = result.get("status", "ok")
+        if status in STATUS_MESSAGES:
+            level, message = STATUS_MESSAGES[status]
+            getattr(st, level)(message)
 
         st.write("")
         c1, c2 = st.columns(2, gap="large")
@@ -434,10 +412,7 @@ elif page == "Eco Dashboard":
         color="#218C52",
     )
 
-    points_total = sum(
-        int(i.get("points", 0)) for i in eco_points if str(i.get("points", 0)).isdigit()
-    )
-    st.metric("Eco Points Earned", points_total)
+    st.metric("Eco Points Earned (all users)", total_points(eco_points))
 
     if history:
         st.subheader("Recent Scan History")
@@ -509,6 +484,7 @@ elif page == "Eco Challenges":
         eco_points.append(
             {
                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "user": current_user,
                 "challenge": selected_challenge,
                 "points": challenges[selected_challenge],
             }
@@ -517,14 +493,12 @@ elif page == "Eco Challenges":
             st.success(f"Challenge recorded! +{challenges[selected_challenge]} points")
             st.rerun()
 
-    total_points = sum(
-        int(i.get("points", 0)) for i in eco_points if str(i.get("points", 0)).isdigit()
-    )
-    st.metric("Your Eco Points", total_points)
+    st.metric(f"Eco Points for {current_user}", total_points(eco_points, current_user))
 
-    if eco_points:
+    my_points = [i for i in eco_points if i.get("user", "Guest") == current_user]
+    if my_points:
         st.subheader("Completed Challenges")
-        for item in reversed(eco_points[-10:]):
+        for item in reversed(my_points[-10:]):
             st.write(
                 f'• {item.get("challenge", "Challenge")} — '
                 f'+{item.get("points", 0)} points ({item.get("time", "")})'
@@ -587,8 +561,23 @@ elif page == "Feedback":
                         "comment": comment,
                     }
                 )
+                saved_image = None
+                needs_image = category_correct == "No" or binary_correct == "No"
+                if needs_image and st.session_state.get("last_image"):
+                    try:
+                        FEEDBACK_IMAGE_DIR.mkdir(exist_ok=True)
+                        saved_image = datetime.now().strftime("%Y%m%d_%H%M%S") + ".jpg"
+                        (FEEDBACK_IMAGE_DIR / saved_image).write_bytes(
+                            st.session_state["last_image"]
+                        )
+                    except OSError:
+                        saved_image = None
+                feedback_data[-1]["image"] = saved_image
                 if save_data(FEEDBACK_FILE, feedback_data):
-                    st.success("Feedback saved successfully!")
+                    st.success(
+                        "Feedback saved successfully!"
+                        + (" The image was kept for future retraining." if saved_image else "")
+                    )
     else:
         st.info(
             "First scan an image on the Waste Scanner page, "
@@ -610,7 +599,8 @@ to support waste sorting. It combines two independently trained models.
 - **Disposal Guide:** practical tips for common waste categories.
 - **Eco Dashboard:** scan history and prediction summaries.
 - **Eco Challenges:** self-reported actions with motivational points.
-- **Feedback:** lets users record whether predictions seem correct.
+- **Feedback:** lets users record whether predictions seem correct; wrong predictions keep the image so the models can be retrained later.
+- **Camera input** and **conflict detection** flag unsure or contradictory results.
 
 **Technology:** Python, Streamlit, TensorFlow/Keras, NumPy and Pillow.
 
